@@ -7,3 +7,4 @@ class Order(BaseModel):
     metadata: dict[str, Any] = {}
     product_id: str
     user_id: str
+    quantity: int = 1

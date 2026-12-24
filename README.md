@@ -108,7 +108,8 @@ GenStore is a production-grade, cloud-native e-commerce demonstration platform b
 | [auth-service](./auth-service/) | Python 3.9 · FastAPI | 8081 | `hamzausmani021/auth-service` | Token issuance and session verification |
 | [catalog-service](./catalog-service/) | Python 3.9 · FastAPI | 8000 | `hamzausmani021/catalog-service` | Product listing and order placement |
 | [inference-service](./inference-service/) | Python 3.9 · FastAPI | 8000 | `hamzausmani021/inference-service` | Async order processing via RabbitMQ |
-| rabbitmq | — | 5672 / 15672 | `rabbitmq:management-alpine` | AMQP message broker |
+| rabbitmq | — | 5672 / 15672 | `rabbitmq:4.2.9-management-alpine` | AMQP message broker |
+| postgres | — | 5432 | `postgres:16-alpine` | One separate database each for auth, catalog and inference |
 
 Each service has its own `Dockerfile`, `.ver` version file, and independent release lifecycle.
 
@@ -123,6 +124,7 @@ Each service has its own `Dockerfile`, `.ver` version file, and independent rele
 | Frontend | HTML5, Vanilla JS, Nginx `stable-alpine` |
 | API Framework | Python 3.9, FastAPI, Uvicorn |
 | Messaging | RabbitMQ — pika (AMQP 0-9-1 client) |
+| Database | PostgreSQL 16 — SQLAlchemy, Alembic migrations |
 | Config Management | pydantic-settings, python-dotenv |
 
 ### Infrastructure & Platform
@@ -249,7 +251,7 @@ docker compose up -d
 |---------|----------|----------|
 | RabbitMQ Management UI | `guest` | `guest` |
 
-Test user accounts are seeded in [auth-service/users_db.json](./auth-service/users_db.json) (see [Auth Service README](./auth-service/README.md)).
+Test user accounts are inserted by [auth-service/seed.py](./auth-service/seed.py) (see [Auth Service README](./auth-service/README.md)).
 
 ### Build Individual Images
 
@@ -264,14 +266,16 @@ docker build -t hamzausmani021/inference-service:dev ./inference-service
 ### Run a Service Standalone (without Compose)
 
 ```bash
-# Auth Service
+# Auth Service (requires PostgreSQL and the DB_* variables)
 cd auth-service
 pip install -r requirements.txt
+alembic upgrade head && python seed.py
 python main.py
 
-# Catalog Service (requires RabbitMQ + Auth Service)
+# Catalog Service (requires PostgreSQL, RabbitMQ and Auth Service)
 cd catalog-service
 pip install -r requirements.txt
+alembic upgrade head
 python main.py
 ```
 
@@ -284,6 +288,13 @@ python main.py
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `8081` | HTTP server port |
+| `DB_HOST` | `localhost` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_NAME` | required | Database name (`auth_db`) |
+| `DB_USER` | required | Database user (`auth_service`) |
+| `DB_PASSWORD` | required | Database password |
+| `TOKEN_EXPIRY_HOURS` | `1` | How long a login stays valid |
+| `SEED_DEMO_USERS` | `false` | Whether `seed.py` inserts the demo users |
 
 ### Catalog Service
 
@@ -294,6 +305,11 @@ python main.py
 | `RABBITMQ_PORT` | `5672` | RabbitMQ AMQP port |
 | `RABBITMQ_TOPIC` | `orders` | Queue name for order events |
 | `AUTH_SERVICE_URL` | `http://auth-service:8081` | Auth service base URL |
+| `DB_HOST` | `localhost` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_NAME` | required | Database name (`catalog_db`) |
+| `DB_USER` | required | Database user (`catalog_service`) |
+| `DB_PASSWORD` | required | Database password |
 
 ### Inference Service
 
@@ -302,6 +318,11 @@ python main.py
 | `RABBITMQ_HOST` | `localhost` | RabbitMQ hostname |
 | `RABBITMQ_PORT` | `5672` | RabbitMQ AMQP port |
 | `RABBITMQ_TOPIC` | `orders` | Queue name to consume |
+| `DB_HOST` | `localhost` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_NAME` | required | Database name (`inference_db`) |
+| `DB_USER` | required | Database user (`inference_service`) |
+| `DB_PASSWORD` | required | Database password |
 
 ---
 

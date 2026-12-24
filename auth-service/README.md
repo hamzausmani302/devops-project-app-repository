@@ -4,7 +4,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-009688?logo=fastapi)
 ![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker)
 
-Stateless authentication microservice for the GenStore platform. Handles user login, session token issuance, and token verification. All other backend services call this service to validate requests.
+Authentication microservice for the GenStore platform. Handles user login, session token issuance, and token verification. All other backend services call this service to validate requests.
 
 ---
 
@@ -18,8 +18,8 @@ Stateless authentication microservice for the GenStore platform. Handles user lo
 
 - Issues opaque session tokens on successful login
 - Verifies tokens on demand (called by Catalog Service per-request)
-- Backed by a static JSON user database (demo-only; see roadmap for production path)
-- Stateless HTTP server — no persistent storage required in current form
+- Stores users (bcrypt-hashed passwords) and sessions (hashed tokens) in PostgreSQL
+- Rejects tokens it did not issue, and tokens that expired or were logged out
 
 ---
 
@@ -73,7 +73,7 @@ curl "http://localhost:8081/verify?token=user_001.john%40example.com.2024-01-15T
 
 ## Test Users
 
-Seeded in `users_db.json`:
+Inserted by `seed.py` when `SEED_DEMO_USERS=true`. The passwords are public, so use them for demos only:
 
 | Email | Password | Role |
 |-------|----------|------|
@@ -88,10 +88,29 @@ Seeded in `users_db.json`:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `8081` | HTTP server port |
+| `DB_HOST` | `localhost` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_NAME` | required | Database name (`auth_db`) |
+| `DB_USER` | required | Database user (`auth_service`) |
+| `DB_PASSWORD` | required | Database password |
+| `TOKEN_EXPIRY_HOURS` | `1` | How long a login stays valid |
+| `SEED_DEMO_USERS` | `false` | Whether `seed.py` inserts the demo users |
 
-Copy `.env.example` to `.env` and adjust as needed.
+Copy `.env.example` to `.env` and adjust as needed. The service and the migrations load it automatically; variables that are already set take priority.
 
 ---
+
+## Database
+
+The service owns the PostgreSQL database `auth_db`. Its tables are managed by [Alembic](https://alembic.sqlalchemy.org/) in `migrations/`. In Kubernetes an init container applies the migrations before the service starts; Docker Compose uses a one-off `auth-migrate` container.
+
+```bash
+alembic upgrade head                              # apply migrations
+python seed.py                                    # insert the demo users, if enabled
+alembic revision --autogenerate -m "add column"   # create one after changing the models
+```
+
+During a blue-green or canary rollout the old version keeps running against the migrated database, so a migration must not break the previous release.
 
 ## Local Development
 
@@ -108,6 +127,9 @@ source .venv/bin/activate          # Linux/macOS
 # Install dependencies
 pip install -r requirements.txt
 
+# Create the tables and demo users (needs PostgreSQL, see .env.example)
+alembic upgrade head && python seed.py
+
 # Start (development mode with reload)
 uvicorn main:app --host 0.0.0.0 --port 8081 --reload
 
@@ -122,7 +144,7 @@ Interactive API docs: http://localhost:8081/docs
 
 ```bash
 docker build -t hamzausmani021/auth-service:dev .
-docker run -p 8081:8081 hamzausmani021/auth-service:dev
+docker run -p 8081:8081 --env-file .env -e DB_HOST=host.docker.internal hamzausmani021/auth-service:dev
 ```
 
 ---
@@ -133,7 +155,12 @@ docker run -p 8081:8081 hamzausmani021/auth-service:dev
 auth-service/
 ├── main.py            # FastAPI application and all endpoint definitions
 ├── config.py          # Pydantic settings — reads from env / .env file
-├── users_db.json      # Static user database (demo)
+├── database.py        # SQLAlchemy engine and session factory
+├── models.py          # Database tables
+├── repositories.py    # All database queries
+├── security.py        # Password and token hashing
+├── seed.py            # Inserts the demo users
+├── migrations/        # Alembic migrations
 ├── requirements.txt   # Python dependencies
 ├── Dockerfile         # Multi-stage build (python:3.9-slim base)
 ├── .env.example       # Environment variable template
@@ -145,8 +172,11 @@ auth-service/
 
 ## Testing
 
+The tests need PostgreSQL and use their own database, `auth_test`:
+
 ```bash
-pip install pytest
+docker run -d --name test-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=auth_test postgres:16-alpine
+pip install -r requirements.txt
 pytest tests/ -v
 ```
 
@@ -166,10 +196,8 @@ In production, this service is deployed via the `auth-service` Helm chart in [ch
 ## Roadmap
 
 - [ ] JWT token generation and verification (RS256)
-- [ ] Password hashing with bcrypt / argon2
 - [ ] Refresh token support with sliding expiration
 - [ ] User registration endpoint
 - [ ] Role-Based Access Control (RBAC) middleware
-- [ ] PostgreSQL backend (replace JSON file)
 - [ ] Email verification flow
 - [ ] Rate limiting on `/login`

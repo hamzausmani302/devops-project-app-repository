@@ -9,7 +9,10 @@ class RabbitMQPublisher(MessageQueue):
         self.topic = topic
         self.exchange = ''
         channel = self.connect()
-        channel.queue_declare(queue=self.topic)
+        # Must match the declaration in the inference service.
+        channel.queue_declare(queue=self.topic, durable=True)
+        # Makes publish() raise if the broker does not accept the message.
+        channel.confirm_delivery()
 
     def connect(self) -> pika.channel.Channel:
         connection = pika.BlockingConnection(
@@ -23,7 +26,8 @@ class RabbitMQPublisher(MessageQueue):
         self.channel.basic_publish(exchange=self.exchange, routing_key=self.topic,
                               body=json.dumps(message).encode(),
                               properties=pika.BasicProperties(
-                                headers=headers
+                                headers=headers,
+                                delivery_mode=pika.DeliveryMode.Persistent
                             ))
     def consume(self, callback):
         self.channel.basic_consume(queue=self.topic, on_message_callback=callback, auto_ack=True)

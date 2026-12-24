@@ -16,7 +16,8 @@ class RabbitMQPublisher(MessageQueue):
             pika.ConnectionParameters(host=self.host, port=self.port)
         )
         channel = connection.channel()
-        channel.queue_declare(queue=self.topic)
+        # Must match the declaration in the catalog service.
+        channel.queue_declare(queue=self.topic, durable=True)
         channel.basic_qos(prefetch_count=1)
         self.channel = channel
         return self.channel

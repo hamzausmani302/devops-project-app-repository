@@ -21,7 +21,7 @@ Core backend microservice for the GenStore platform. Serves the product catalog 
                                          Inference Service consumes
 ```
 
-- Reads product data from `data.json` (demo-only; see roadmap for DB path)
+- Reads products from, and saves orders to, PostgreSQL
 - Validates request tokens by calling Auth Service before serving protected routes
 - Publishes order events to RabbitMQ using the pika AMQP client
 - Structured as a proper Python package (`catalog_service/`) with layered architecture
@@ -74,11 +74,31 @@ curl -X POST http://localhost:8000/orders \
 | `RABBITMQ_HOST` | `localhost` | RabbitMQ hostname or Kubernetes service name |
 | `RABBITMQ_PORT` | `5672` | RabbitMQ AMQP port |
 | `RABBITMQ_TOPIC` | `orders` | Queue name for order events |
+| `DB_HOST` | `localhost` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_NAME` | required | Database name (`catalog_db`) |
+| `DB_USER` | required | Database user (`catalog_service`) |
+| `DB_PASSWORD` | required | Database password |
+
+Copy `.env.example` to `.env` and adjust as needed. The service and the migrations load it automatically; variables that are already set take priority.
 | `AUTH_SERVICE_URL` | `http://auth-service:8081` | Auth Service base URL for token verification |
 
 > In production Kubernetes, `AUTH_SERVICE_URL` is set to `http://auth-service-stable:8081` to route to the active (stable) deployment, not the preview.
 
 ---
+
+## Database
+
+The service owns the PostgreSQL database `catalog_db`. Its tables are managed by [Alembic](https://alembic.sqlalchemy.org/) in `migrations/`. In Kubernetes an init container applies the migrations before the service starts; Docker Compose uses a one-off `catalog-migrate` container.
+
+```bash
+alembic upgrade head                              # apply migrations
+alembic revision --autogenerate -m "add column"   # create one after changing the models
+```
+
+During a blue-green or canary rollout the old version keeps running against the migrated database, so a migration must not break the previous release.
+
+The first migration also inserts the four demo products.
 
 ## Local Development
 
@@ -114,6 +134,9 @@ docker run -d --name rabbitmq \
   -p 5672:5672 -p 15672:15672 \
   rabbitmq:management-alpine
 
+# Create the tables (needs PostgreSQL and the DB_* variables)
+alembic upgrade head
+
 # Start the service
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
@@ -140,8 +163,7 @@ docker run -p 8000:8000 \
 catalog-service/
 ├── main.py                          # FastAPI application entrypoint
 ├── config.py                        # Pydantic settings
-├── data.json                        # Product catalog data (demo)
-├── orders.json / order.json         # Order data (demo)
+├── migrations/                      # Alembic migrations
 ├── requirements.txt                 # Python dependencies
 ├── Dockerfile                       # Container build (python:3.9-slim)
 ├── .ver                             # Version file — drives Docker image tag in CI
@@ -169,8 +191,11 @@ catalog-service/
 
 ## Testing
 
+The tests need PostgreSQL and use their own database, `catalog_test`:
+
 ```bash
-pip install pytest
+docker run -d --name test-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=catalog_test postgres:16-alpine
+pip install -r requirements.txt
 pytest tests/ -v
 ```
 
@@ -189,7 +214,6 @@ Deployed via the `catalog-service` Helm chart in [charts-repository](../../chart
 
 ## Roadmap
 
-- [ ] PostgreSQL backend (replace `data.json`)
 - [ ] Pagination and filtering on `/products`
 - [ ] Response caching (Redis)
 - [ ] Idempotent order submission (deduplication key)

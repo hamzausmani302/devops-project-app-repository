@@ -1,19 +1,22 @@
 """
 FastAPI Authentication Service
-Simple auth service with dummy database for login functionality
+Login, session tokens and user lookup, backed by PostgreSQL
 """
 
-from fastapi import FastAPI, HTTPException, status,  Header, Response
+from fastapi import Depends, FastAPI, HTTPException, status, Header, Response
 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, EmailStr
-import json
-import os
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional, Annotated
 from config import settings
+from database import SessionLocal
+from models import User
+from repositories import SessionRepository, UserRepository
+from security import hash_password, verify_password
 
 app = FastAPI(title=settings.app_name, version=settings.version)
 origins = [
@@ -48,31 +51,40 @@ class LoginResponse(BaseModel):
     """Login response model"""
     token: str
     user: UserResponse
-    expiresIn: int = 3600  # Token expires in 1 hour
+    expiresIn: int  # Seconds until the token expires
 
 
 # ============================================================================
-# Database Operations
+# Helpers
 # ============================================================================
 
-def load_users_db() -> list:
-    """Load users from JSON file"""
-    db_path = os.path.join(os.path.dirname(__file__), "users_db.json")
-    try:
-        with open(db_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        print(f"Warning: {db_path} not found")
-        return []
+# Checked when the email is unknown, so that a failed login takes the same time
+# whether or not the account exists.
+UNKNOWN_USER_HASH = hash_password(secrets.token_hex(16))
 
 
-def find_user_by_email(email: str) -> Optional[dict]:
-    """Find user by email in database"""
-    users = load_users_db()
-    for user in users:
-        if user["email"] == email:
-            return user
-    return None
+def get_db():
+    """
+    One session per request. Routes that write must commit before they return,
+    because FastAPI may only run this cleanup after the response is sent.
+    """
+    with SessionLocal() as db:
+        yield db
+
+
+Db = Annotated[Session, Depends(get_db)]
+
+
+def to_user_response(user: User) -> UserResponse:
+    return UserResponse(id=user.id, email=user.email, name=user.name, role=user.role)
+
+
+def strip_bearer(header: Optional[str]) -> str:
+    """Accept both "<token>" and "Bearer <token>" """
+    value = (header or "").strip()
+    if value.lower().startswith("bearer "):
+        return value[len("bearer "):].strip()
+    return value
 
 
 def generate_token(user_id: str, email: str) -> str:
@@ -94,75 +106,35 @@ async def health_check():
     return {"status": "healthy", "service": "auth-service"}
 
 @app.get("/authorize")
-async def authorize(
-    cookie: Annotated[Optional[str], Header(alias="Authorization")],
-    request_uri: Annotated[str, Header()],
-    request_method: Annotated[str, Header()],
-):
-    print(request_uri, request_method, cookie)
-    parts = cookie.split("|.|")
-    if parts[1] == "john@example.com":
-        # set headers
-        users = load_users_db()
-        for user in users:
-            if user["id"] == parts[0]:
-                user = user
-                headers = {
-                    "x-user-id": user["id"],
-                    "x-username": user["email"],
-                    "x-user-role": user["role"],
-                    "authorization": cookie
-                }
-                return Response(
-                    content="OK",
-                    headers=headers,
-                    status_code=200
-                )
-    return Response(
-        status_code=401,
-        content="Unathorized"
-    )
-
-
 @app.post("/authorize")
-async def authorize(
-    cookie: Annotated[Optional[str], Header(alias="Authorization")],
+def authorize(
+    db: Db,
     request_uri: Annotated[str, Header()],
     request_method: Annotated[str, Header()],
+    authorization: Annotated[Optional[str], Header()] = None,
 ):
-    print(request_uri, request_method, cookie)
-    parts = cookie.split("|.|")
-    print(parts)
-    if parts[1] == "john@example.com":
-        # set headers
-        users = load_users_db()
-        for user in users:
-            if user["id"] == parts[0]:
-                user = user
-                headers = {
-                    "x-user-id": user["id"],
-                    "x-username": user["email"],
-                    "x-user-role": user["role"],
-                    "authorization": cookie
-                }
-                return Response(
-                    content="OK",
-                    headers=headers,
-                    status_code=200
-                )
+    """Tell the gateway whether the request carries a valid session"""
+    user = SessionRepository(db).get_user(strip_bearer(authorization))
+    if user is None:
+        return Response(status_code=401, content="Unauthorized")
     return Response(
-        status_code=401,
-        content="Unathorized"
+        content="OK",
+        headers={
+            "x-user-id": user.id,
+            "x-username": user.email,
+            "x-user-role": user.role,
+            "authorization": authorization,
+        },
+        status_code=200,
     )
-
 
 
 @app.post("/login", response_model=LoginResponse)
-async def login(request: LoginRequest):
+def login(request: LoginRequest, db: Db):
     """
     Login endpoint
     
-    Accepts email and password, validates against dummy database,
+    Accepts email and password, validates against the users table,
     and returns token and user information.
     
     Args:
@@ -185,55 +157,39 @@ async def login(request: LoginRequest):
             detail="Email and password are required"
         )
     
-    # Find user in database
-    user = find_user_by_email(email)
-    
-    if not user:
+    user = UserRepository(db).get_by_email(email)
+    password_hash = user.password_hash if user else UNKNOWN_USER_HASH
+
+    if not verify_password(password, password_hash) or user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
     
-    # Verify password
-    if user["password"] != password:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password"
-        )
-    
-    # Generate token
-    token = generate_token(user["id"], user["email"])
-    
-    # Build response
-    user_response = UserResponse(
-        id=user["id"],
-        email=user["email"],
-        name=user["name"],
-        role=user["role"]
-    )
-    
-    response = LoginResponse(
+    token = generate_token(user.id, user.email)
+    lifetime = timedelta(hours=settings.token_expiry_hours)
+    SessionRepository(db).create(user.id, token, lifetime)
+    db.commit()
+
+    return LoginResponse(
         token=token,
-        user=user_response,
-        expiresIn=3600
+        user=to_user_response(user),
+        expiresIn=int(lifetime.total_seconds())
     )
-    
-    return response
 
 
 @app.post("/logout")
-async def logout():
-    """
-    Logout endpoint
-    
-    In production, this would invalidate the token.
-    For now, it's just a placeholder.
-    """
+def logout(db: Db, authorization: Annotated[Optional[str], Header()] = None):
+    """End the session whose token is in the Authorization header, if any"""
+    token = strip_bearer(authorization)
+    if token:
+        SessionRepository(db).delete(token)
+        db.commit()
     return {"message": "Logged out successfully"}
 
 
 @app.post("/verify")
-async def verify_token(token: Optional[str] = None):
+def verify_token(db: Db, token: Optional[str] = None):
     """
     Verify token endpoint
     
@@ -250,13 +206,22 @@ async def verify_token(token: Optional[str] = None):
             detail="Token required"
         )
     
-    # In production, verify the JWT token properly
-    # For now, just return a success response
-    return {"message": "Token is valid", "token": token}
+    user = SessionRepository(db).get_user(token)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token"
+        )
+
+    return {
+        "message": "Token is valid",
+        "token": token,
+        "user": to_user_response(user),
+    }
 
 
 @app.get("/users/{user_id}")
-async def get_user(user_id: str):
+def get_user(user_id: str, db: Db):
     """
     Get user by ID
     
@@ -266,17 +231,10 @@ async def get_user(user_id: str):
     Returns:
         User information
     """
-    users = load_users_db()
-    
-    for user in users:
-        if user["id"] == user_id:
-            return UserResponse(
-                id=user["id"],
-                email=user["email"],
-                name=user["name"],
-                role=user["role"]
-            )
-    
+    user = UserRepository(db).get_by_id(user_id)
+    if user is not None:
+        return to_user_response(user)
+
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         detail="User not found"

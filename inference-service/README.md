@@ -27,6 +27,9 @@ Event-driven microservice that processes order events published by the Catalog S
 
 - Consumes messages from the `orders` RabbitMQ queue
 - Processes each order through the inference workflow
+- Records each order in the `inference_jobs` table as `processing`, then `completed` or `failed`
+- Skips an order that is already completed if RabbitMQ delivers it again
+- After each completed order, builds a dummy profile from all of that user's completed orders and saves it in `user_insights` (totals, favorite product, segment)
 - Designed as a background worker — decoupled from the request path
 - Demonstrates async, event-driven integration patterns in a microservices architecture
 
@@ -39,6 +42,36 @@ Event-driven microservice that processes order events published by the Catalog S
 | `RABBITMQ_HOST` | `localhost` | RabbitMQ hostname or Kubernetes service name |
 | `RABBITMQ_PORT` | `5672` | RabbitMQ AMQP port |
 | `RABBITMQ_TOPIC` | `orders` | Queue name to consume from |
+| `DB_HOST` | `localhost` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_NAME` | required | Database name (`inference_db`) |
+| `DB_USER` | required | Database user (`inference_service`) |
+| `DB_PASSWORD` | required | Database password |
+
+Copy `.env.example` to `.env` and adjust as needed. The service and the migrations load it automatically; variables that are already set take priority.
+
+---
+
+## Database
+
+The service owns the PostgreSQL database `inference_db`. Its tables are managed by [Alembic](https://alembic.sqlalchemy.org/) in `migrations/`. In Kubernetes an init container applies the migrations before the service starts; Docker Compose uses a one-off `inference-migrate` container.
+
+```bash
+alembic upgrade head                              # apply migrations
+alembic revision --autogenerate -m "add column"   # create one after changing the models
+```
+
+During a blue-green or canary rollout the old version keeps running against the migrated database, so a migration must not break the previous release.
+
+## Testing
+
+The tests need PostgreSQL and use their own database, `inference_test`:
+
+```bash
+docker run -d --name test-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=inference_test postgres:16-alpine
+pip install -r requirements.txt
+pytest tests/ -v
+```
 
 ---
 
@@ -67,6 +100,9 @@ docker run -d --name rabbitmq \
   -p 5672:5672 -p 15672:15672 \
   rabbitmq:management-alpine
 
+# Create the table (needs PostgreSQL and the DB_* variables)
+alembic upgrade head
+
 # Start the service
 python main.py
 ```
@@ -91,6 +127,10 @@ docker run \
   -e RABBITMQ_HOST=host.docker.internal \
   -e RABBITMQ_PORT=5672 \
   -e RABBITMQ_TOPIC=orders \
+  -e DB_HOST=host.docker.internal \
+  -e DB_NAME=inference_db \
+  -e DB_USER=inference_service \
+  -e DB_PASSWORD=<password> \
   hamzausmani021/inference-service:dev
 ```
 
@@ -103,6 +143,11 @@ inference-service/
 ├── main.py                          # Service entrypoint — starts the consumer loop
 ├── messaging_service.py             # High-level messaging abstraction
 ├── rabbitmq_message_adapter.py      # pika-based RabbitMQ consumer/publisher adapter
+├── database.py                      # SQLAlchemy engine and session factory
+├── models.py                        # Database tables
+├── repositories.py                  # All database queries
+├── insights.py                      # Dummy inference: order history to user profile
+├── migrations/                      # Alembic migrations
 ├── config.py                        # Pydantic settings — reads from env
 ├── requirements.txt                 # Python dependencies (pika, pydantic-settings)
 ├── Dockerfile                       # python:3.9-slim base
